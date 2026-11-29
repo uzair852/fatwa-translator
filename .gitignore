@@ -1,0 +1,6 @@
+.env
+__pycache__/
+*.pyc
+sample_fatwa_protected.txt
+sample_fatwa_translated.txt
+en.sahih.txt
