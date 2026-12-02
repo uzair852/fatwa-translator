@@ -2,15 +2,18 @@ import re
 import time
 
 from quran_data import QURAN_AR, QURAN_EN
-from quran_detect import find_vowelled_spans, identify_verse, normalize
+from quran_detect import (find_vowelled_spans, locate_quote, normalize, ref_label,
+                          verse_text_en)
 from translate import EXTRACT_MODELS, GEMINI_MODELS, SYSTEM_PROMPT, llm_generate
 
-# A written reference right after a verse. Supports both formats:
-#   " [الذاريات:56]"   (binbaz.org.sa style)
-#   " البقرة/ 190"     (islamqa.info style)
+# A written reference right after a quote. Supports:
+#   " [الذاريات:56]"            (binbaz.org.sa style)
+#   " البقرة/ 190" or "/19:20"  (islamqa.info style, single verse or range)
+#   " (32) سورة الإسراء"        (verse number in brackets, optionally followed by the surah name)
 ARABIC_REF_AFTER = re.compile(
-    r"\s*(?:\[[^\]\n]{1,40}?:\s*(\d{1,3})\s*\]"
-    r"|[\u0621-\u064A]+(?: [\u0621-\u064A]+)?\s*/\s*(\d{1,3}))"
+    r"\s*(?:\[[^\]\n]{1,40}?:\s*(\d{1,3})(?:\s*[-–]\s*\d{1,3})?\s*\]"
+    r"|[ء-ي]+(?: [ء-ي]+)?\s*/\s*(\d{1,3})(?:\s*[-–:]\s*\d{1,3})?"
+    r"|\(\s*(\d{1,3})\s*\)(?:\s*سورة\s+[ء-ي]+(?:\s[ء-ي]+)?)?)"
 )
 # Any "number:number" in the LLM output, e.g. "39:41"
 ENGLISH_REF = re.compile(r"\b\d{1,3}\s*:\s*\d{1,3}\b")
@@ -21,10 +24,10 @@ PLACEHOLDER = re.compile(r"\[\[Q\d+\]\]")
 PARAGRAPH_SPLIT = re.compile(r"\n\s*\n")
 MAX_CHUNK_CHARS = 4000        # Gemini handles large parts well; fewer parts = more consistent terms
 CONTEXT_CHARS = 1500          # how much of the previous translation to show for consistency
-MIN_WORDS_TO_WARN_NO_MATCH = 4  # short vowelled prose phrases are ignored silently
+MIN_WORDS_UNMATCHED = 4       # unmatched vowelled passages this long are counted (usually hadith)
 
-EXTRACT_PROMPT = """You are given a Quran verse in Arabic, its official English translation (Sahih International),
-and a FRAGMENT of the Arabic verse that a scholar quoted.
+EXTRACT_PROMPT = """You are given one or more consecutive Quran verses in Arabic, their official English
+translation (Sahih International), and a FRAGMENT of the Arabic that a scholar quoted.
 
 Return ONLY the part of the English translation that corresponds to the Arabic fragment -
 no more and no less. Copy it EXACTLY, word for word, from the English translation,
@@ -81,16 +84,17 @@ def find_in_official(candidate: str, full_en: str):
     return full_en[start:end]
 
 
-def extract_partial_translation(fragment_ar: str, sura: int, aya: int):
-    """Ask Gemini to pick the matching part of the official translation.
+def extract_partial_translation(fragment_ar: str, sura: int, first: int, last: int):
+    """Ask Gemini to pick the matching part of the official translation of verses first..last.
     Returns that part only if it exists in Sahih International, else None."""
-    key = (normalize(fragment_ar), sura, aya)
+    key = (normalize(fragment_ar), sura, first, last)
     if key in _extract_cache:
         return _extract_cache[key]
 
-    full_en = QURAN_EN[(sura, aya)]
+    full_ar = " ".join(QURAN_AR[(sura, a)] for a in range(first, last + 1))
+    full_en = verse_text_en(sura, first, last)
     user_msg = (
-        f"Arabic verse ({sura}:{aya}):\n{QURAN_AR[(sura, aya)]}\n\n"
+        f"Arabic verse(s) ({ref_label(sura, first, last)}):\n{full_ar}\n\n"
         f"English translation:\n{full_en}\n\n"
         f"Arabic fragment:\n{fragment_ar}"
     )
@@ -98,7 +102,7 @@ def extract_partial_translation(fragment_ar: str, sura: int, aya: int):
         candidate = llm_generate(EXTRACT_PROMPT, user_msg, models=EXTRACT_MODELS)
         result = find_in_official(candidate, full_en)
     except RuntimeError:
-        result = None  # fall back to showing the full verse
+        result = None  # fall back to showing the full verse(s)
 
     _extract_cache[key] = result
     return result
@@ -107,34 +111,69 @@ def extract_partial_translation(fragment_ar: str, sura: int, aya: int):
 # ---------------------------------------------------------------------------
 # Quran protection
 # ---------------------------------------------------------------------------
-def protect_quran(text: str):
-    """Replace detected Quran verses with [[Q1]], [[Q2]], ... placeholders.
-    Returns (protected_text, verses, warnings)."""
-    # Pass 1: detect passages, match them, and use any written reference to narrow matches
-    candidates = []
-    for start, end in find_vowelled_spans(text):
-        span = text[start:end]
-        matches = identify_verse(span)
+BRACKET_PAIRS = {("(", ")"), ("﴿", "﴾"), ("«", "»"), ("[", "]"), ('"', '"')}
 
+
+def _expand_brackets(text: str, start: int, end: int):
+    """If the quote is wrapped in brackets (possibly with spaces inside), include them."""
+    i, j = start, end
+    while i > 0 and text[i - 1].isspace():
+        i -= 1
+    while j < len(text) and text[j].isspace():
+        j += 1
+    if i > 0 and j < len(text) and (text[i - 1], text[j]) in BRACKET_PAIRS:
+        return i - 1, j + 1
+    return start, end
+
+
+def _overlaps_cited(match, cited_verses) -> bool:
+    sura, first, last, _ = match
+    return any((sura, a) in cited_verses for a in range(first, last + 1))
+
+
+def protect_quran(text: str):
+    """Replace detected Quran quotes with [[Q1]], [[Q2]], ... placeholders.
+    Returns (protected_text, verses, warnings, unmatched_count)."""
+    # Pass 1: detect passages, locate the quote inside each, use any written reference to narrow
+    candidates = []
+    unmatched = 0
+    for span_start, span_end in find_vowelled_spans(text):
+        matches, start, end = locate_quote(text, span_start, span_end)
+        if not matches:
+            if len(text[span_start:span_end].split()) >= MIN_WORDS_UNMATCHED:
+                unmatched += 1  # usually a vowelled hadith - translated normally, not a problem
+            continue
+
+        while end > start and text[end - 1] in ".,:;!?،؛":
+            end -= 1  # keep punctuation after the quote (e.g. "قوله تعالى (...):") in the text
+        fragment = text[start:end]
+        start, end = _expand_brackets(text, start, end)
         ref = ARABIC_REF_AFTER.match(text, end)
-        written_aya = int(ref.group(1) or ref.group(2)) if ref else None
-        ref_end = ref.end() if ref else end
+        written_aya = None
+        ref_end = end
+        if ref:
+            number = next(g for g in ref.groups() if g is not None)
+            written_aya = int(number)
+            ref_end = ref.end()
 
         if written_aya is not None and len(matches) > 1:
-            narrowed = [m for m in matches if m[1] == written_aya]
+            narrowed = [m for m in matches if m[1] <= written_aya <= m[2]]
             if narrowed:
                 matches = narrowed
 
-        candidates.append({
-            "start": start, "end": end, "ref_end": ref_end, "span": span,
-            "matches": matches, "written_aya": written_aya,
-        })
+        candidates.append({"start": start, "end": end, "ref_end": ref_end,
+                           "span": fragment, "matches": matches,
+                           "written_aya": written_aya})
 
-    # Pass 2: resolve remaining ambiguity by preferring verses already identified in this fatwa
-    cited = {(c["matches"][0][0], c["matches"][0][1]) for c in candidates if len(c["matches"]) == 1}
+    # Pass 2: resolve remaining ambiguity by preferring verses already identified in this text
+    cited_verses = set()
+    for c in candidates:
+        if len(c["matches"]) == 1:
+            sura, first, last, _ = c["matches"][0]
+            cited_verses.update((sura, a) for a in range(first, last + 1))
     for c in candidates:
         if len(c["matches"]) > 1:
-            narrowed = [m for m in c["matches"] if (m[0], m[1]) in cited]
+            narrowed = [m for m in c["matches"] if _overlaps_cited(m, cited_verses)]
             if len(narrowed) == 1:
                 c["matches"] = narrowed
 
@@ -142,35 +181,32 @@ def protect_quran(text: str):
     verses = {}
     warnings = []
     pieces = []
-    last = 0
+    last_pos = 0
     n = 0
 
     for c in candidates:
-        words = len(c["span"].split())
         if len(c["matches"]) != 1:
-            if len(c["matches"]) > 1:
-                refs = ", ".join(f"{s}:{a}" for s, a, _ in c["matches"][:5])
-                warnings.append(f"A Quran passage (chars {c['start']}-{c['end']}) matches several "
-                                f"verses ({refs}) and was not protected - check it manually.")
-            elif words >= MIN_WORDS_TO_WARN_NO_MATCH:
-                warnings.append(f"A vowelled passage (chars {c['start']}-{c['end']}) did not match "
-                                f"any verse and was not protected - check it manually.")
+            refs = ", ".join(ref_label(s, a, b) for s, a, b, _ in c["matches"][:5])
+            warnings.append(f"A Quran passage (chars {c['start']}-{c['end']}) matches several "
+                            f"verses ({refs}) and was not protected - check it manually.")
             continue
 
-        sura, aya, is_full = c["matches"][0]
-        if c["written_aya"] is not None and c["written_aya"] != aya:
-            warnings.append(f"Source says verse {c['written_aya']} but the text matches "
-                            f"{sura}:{aya} - check it manually.")
+        sura, first, last, is_full = c["matches"][0]
+        w = c["written_aya"]
+        if w is not None and not (first <= w <= last):
+            warnings.append(f"Source says verse {w} but the text matches "
+                            f"{ref_label(sura, first, last)} - check it manually.")
 
         n += 1
         key = f"[[Q{n}]]"
-        verses[key] = {"sura": sura, "aya": aya, "is_full": is_full, "fragment": c["span"]}
-        pieces.append(text[last:c["start"]])
+        verses[key] = {"sura": sura, "first": first, "last": last,
+                       "is_full": is_full, "fragment": c["span"]}
+        pieces.append(text[last_pos:c["start"]])
         pieces.append(f" {key} ")
-        last = c["ref_end"]
+        last_pos = c["ref_end"]
 
-    pieces.append(text[last:])
-    return "".join(pieces), verses, warnings
+    pieces.append(text[last_pos:])
+    return "".join(pieces), verses, warnings, unmatched
 
 
 # ---------------------------------------------------------------------------
@@ -228,21 +264,20 @@ def check_llm_output(english: str, verses: dict) -> list:
 def restore_quran(english: str, verses: dict) -> str:
     """Replace placeholders with verified Sahih International text and correct references."""
     for key, v in verses.items():
-        sura, aya = v["sura"], v["aya"]
-        full_en = QURAN_EN[(sura, aya)]
+        sura, first, last = v["sura"], v["first"], v["last"]
+        full_en = verse_text_en(sura, first, last)
+        label = f"[Quran {ref_label(sura, first, last)}]"
 
         if v["is_full"]:
             verse_en = full_en
-            label = f"[Quran {sura}:{aya}]"
         else:
             fragment_ar = QUOTE_BRACKETS.sub("", v["fragment"]).strip()
-            part = extract_partial_translation(fragment_ar, sura, aya)
+            part = extract_partial_translation(fragment_ar, sura, first, last)
             if part:
                 verse_en = part
-                label = f"[Quran {sura}:{aya}]"
             else:
                 verse_en = full_en
-                label = f"[Quran {sura}:{aya}] (full verse shown; the source quotes only part of it)"
+                label += " (full verse shown; the source quotes only part of it)"
 
         verse_en = verse_en.replace('"', "'")  # avoid nested double quotes
         english = english.replace(key, f'"{verse_en}" {label}')
@@ -250,14 +285,15 @@ def restore_quran(english: str, verses: dict) -> str:
 
 
 def unique_verses(verses: dict) -> list:
-    """One entry per distinct verse, for display."""
+    """One entry per distinct verse (quotes spanning several verses are listed verse by verse)."""
     unique = {}
     for v in verses.values():
-        k = (v["sura"], v["aya"])
-        if k not in unique:
-            unique[k] = {"sura": k[0], "aya": k[1], "is_full": v["is_full"], "text": QURAN_EN[k]}
-        else:
-            unique[k]["is_full"] = unique[k]["is_full"] and v["is_full"]
+        for aya in range(v["first"], v["last"] + 1):
+            k = (v["sura"], aya)
+            if k not in unique:
+                unique[k] = {"sura": k[0], "aya": aya, "is_full": v["is_full"], "text": QURAN_EN[k]}
+            else:
+                unique[k]["is_full"] = unique[k]["is_full"] and v["is_full"]
     return list(unique.values())
 
 
@@ -266,7 +302,7 @@ def translate_with_quran_protection(arabic_text: str, progress=None) -> dict:
     Returns english text, detected verses, warnings, chunk count, and time taken."""
     start = time.time()
 
-    protected, verses, warnings = protect_quran(arabic_text)
+    protected, verses, warnings, unmatched = protect_quran(arabic_text)
     chunks = split_into_chunks(protected)
 
     parts = []
@@ -288,6 +324,7 @@ def translate_with_quran_protection(arabic_text: str, progress=None) -> dict:
         "verses": unique_verses(verses),
         "quotes": len(verses),
         "warnings": warnings,
+        "unmatched_passages": unmatched,
         "chunks": len(chunks),
         "seconds": time.time() - start,
     }
@@ -304,6 +341,7 @@ if __name__ == "__main__":
     result = translate_with_quran_protection(arabic_text, progress=print_progress)
 
     print(f"\nQuran quotes protected: {result['quotes']} ({len(result['verses'])} distinct verses)")
+    print(f"Unmatched vowelled passages (usually hadith): {result['unmatched_passages']}")
     for w in result["warnings"]:
         print("WARNING:", w)
 
