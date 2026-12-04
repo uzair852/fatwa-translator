@@ -12,10 +12,13 @@ GEMINI_MODELS = ["gemini-3.5-flash", "gemini-3.8-flash", "gemini-3.7-flash"]    
 EXTRACT_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash"]  # verse extraction
 
 REQUEST_TIMEOUT_MS = 120_000  # give up on a single attempt after 120 seconds
+MAX_COOLDOWN_SECONDS = 900    # a rate-limited model is skipped for up to 15 minutes
 
 # Error markers that mean "try again later" rather than "your request is wrong"
-RETRYABLE_MARKERS = ("429", "RESOURCE_EXHAUSTED", "500", "INTERNAL",
-                     "503", "UNAVAILABLE", "overloaded", "high demand")
+QUOTA_MARKERS = ("429", "RESOURCE_EXHAUSTED")
+OVERLOADED_MARKERS = ("500", "INTERNAL", "503", "UNAVAILABLE", "overloaded", "high demand")
+NETWORK_MARKERS = ("RemoteProtocolError", "Server disconnected", "ConnectError", "ReadError",
+                   "WriteError", "Connection reset", "ConnectionError", "RemoteDisconnected")
 TIMEOUT_MARKERS = ("timed out", "Timeout", "timeout", "DEADLINE_EXCEEDED", "504")
 NOT_FOUND_MARKERS = ("404", "NOT_FOUND")
 
@@ -61,63 +64,100 @@ if not _api_key:
     raise SystemExit("GEMINI_API_KEY not found - check your .env file is in the project folder.")
 _client = genai.Client(api_key=_api_key, http_options={"timeout": REQUEST_TIMEOUT_MS})
 
+# Rate-limited models are skipped for a while instead of being waited on for every request
+_cooldown_until = {}   # model -> time.time() when it may be tried again
+_strikes = {}          # model -> consecutive rate-limit failures
+
 
 def _log(message: str) -> None:
     print(f"[gemini {time.strftime('%H:%M:%S')}] {message}", flush=True)
 
 
+def _cool_down(model: str) -> None:
+    _strikes[model] = _strikes.get(model, 0) + 1
+    seconds = min(60 * 2 ** (_strikes[model] - 1), MAX_COOLDOWN_SECONDS)  # 1, 2, 4, 8, 15 min
+    _cooldown_until[model] = time.time() + seconds
+    _log(f"{model}: rate-limited - skipping it for {seconds // 60} min")
+
+
 def llm_generate(system_prompt: str, user_text: str, models=GEMINI_MODELS,
                  retries_per_model: int = 3) -> str:
-    """Call Gemini. On busy/rate-limit errors, waits and retries; on timeouts or missing models,
-    moves straight to the next model. Prints one line per attempt to the terminal."""
+    """Call Gemini with retries and fallbacks:
+    - rate-limited (429): skip that model for a while and use the next one straight away
+    - busy (503), network drops, or slow: wait briefly and retry, then move to the next model
+    - not available (404): move to the next model
+    Prints one line per event to the terminal so slow runs can be diagnosed."""
     label = "translate" if models == GEMINI_MODELS else "extract"
     call_start = time.time()
     errors = []  # (model, short reason) for each model that failed
 
-    for model in models:
-        for attempt in range(retries_per_model):
-            attempt_start = time.time()
-            try:
-                response = _client.models.generate_content(
-                    model=model,
-                    contents=user_text,
-                    config={"system_instruction": system_prompt},
-                )
-                text = (response.text or "").strip()
-                if not text:
-                    raise RuntimeError(f"{model} returned an empty response")
-                _log(f"{label}: {model} OK in {time.time() - attempt_start:.1f}s "
-                     f"(attempt {attempt + 1}, total {time.time() - call_start:.1f}s)")
-                return text
-            except Exception as e:  # noqa: BLE001 - we inspect the message below
-                msg = f"{type(e).__name__}: {e}"
-                took = time.time() - attempt_start
+    for _pass in range(3):
+        tried_any = False
+        for model in models:
+            if time.time() < _cooldown_until.get(model, 0):
+                continue  # still cooling down after a rate limit
+            tried_any = True
 
-                if any(m in msg for m in TIMEOUT_MARKERS):
-                    _log(f"{label}: {model} TOO SLOW (no answer after {took:.0f}s) - moving to next model")
-                    errors.append((model, "too slow"))
-                    break  # retrying a slow model wastes time - try the next one
+            for attempt in range(retries_per_model):
+                attempt_start = time.time()
+                try:
+                    response = _client.models.generate_content(
+                        model=model,
+                        contents=user_text,
+                        config={"system_instruction": system_prompt},
+                    )
+                    text = (response.text or "").strip()
+                    if not text:
+                        raise RuntimeError(f"{model} returned an empty response")
+                    _strikes[model] = 0
+                    _log(f"{label}: {model} OK in {time.time() - attempt_start:.1f}s "
+                         f"(attempt {attempt + 1}, total {time.time() - call_start:.1f}s)")
+                    return text
+                except Exception as e:  # noqa: BLE001 - we inspect the message below
+                    msg = f"{type(e).__name__}: {e}"
+                    took = time.time() - attempt_start
 
-                if any(m in msg for m in RETRYABLE_MARKERS) or "empty response" in msg:
-                    if attempt < retries_per_model - 1:
-                        wait = 10 * (attempt + 1)  # 10s, then 20s
-                        _log(f"{label}: {model} BUSY after {took:.1f}s - waiting {wait}s "
-                             f"({msg[:70]})")
-                        time.sleep(wait)
-                        continue
-                    _log(f"{label}: {model} still busy - moving to next model")
-                    errors.append((model, "busy or rate-limited"))
-                    break  # still failing - try the next model
+                    if any(m in msg for m in QUOTA_MARKERS):
+                        if attempt == 0:
+                            time.sleep(5)  # a per-minute limit may clear in seconds
+                            continue
+                        _cool_down(model)
+                        errors.append((model, "rate-limited"))
+                        break
 
-                if any(m in msg for m in NOT_FOUND_MARKERS):
-                    _log(f"{label}: {model} NOT AVAILABLE - moving to next model")
-                    errors.append((model, "not available"))
-                    break  # model not available - try the next model
+                    if any(m in msg for m in TIMEOUT_MARKERS):
+                        _log(f"{label}: {model} TOO SLOW (no answer after {took:.0f}s) - next model")
+                        errors.append((model, "too slow"))
+                        break
 
-                _log(f"{label}: {model} ERROR - {msg[:120]}")
-                raise  # a real error (e.g. bad key) - show it
+                    if (any(m in msg for m in OVERLOADED_MARKERS + NETWORK_MARKERS)
+                            or "empty response" in msg):
+                        if attempt < retries_per_model - 1:
+                            wait = 10 * (attempt + 1)  # 10s, then 20s
+                            _log(f"{label}: {model} BUSY/NETWORK after {took:.1f}s - waiting {wait}s "
+                                 f"({msg[:70]})")
+                            time.sleep(wait)
+                            continue
+                        _log(f"{label}: {model} still failing - next model")
+                        errors.append((model, "busy or network error"))
+                        break
 
-    summary = "; ".join(f"{m}: {reason}" for m, reason in errors)
+                    if any(m in msg for m in NOT_FOUND_MARKERS):
+                        _log(f"{label}: {model} NOT AVAILABLE - next model")
+                        errors.append((model, "not available"))
+                        break
+
+                    _log(f"{label}: {model} ERROR - {msg[:120]}")
+                    raise  # a real error (e.g. bad key) - show it
+
+        if tried_any:
+            break
+        # Every model is cooling down: wait for the first one to become available again
+        wait = max(1, min(_cooldown_until.get(m, 0) for m in models) - time.time())
+        _log(f"{label}: all models are rate-limited - waiting {wait / 60:.1f} min")
+        time.sleep(wait)
+
+    summary = "; ".join(f"{m}: {reason}" for m, reason in errors) or "all models rate-limited"
     raise RuntimeError(f"All Gemini models failed ({summary}). Please try again in a few minutes.")
 
 
