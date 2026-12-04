@@ -22,21 +22,17 @@ NETWORK_MARKERS = ("RemoteProtocolError", "Server disconnected", "ConnectError",
 TIMEOUT_MARKERS = ("timed out", "Timeout", "timeout", "DEADLINE_EXCEEDED", "504")
 NOT_FOUND_MARKERS = ("404", "NOT_FOUND")
 
-SYSTEM_PROMPT = """You translate Islamic scholarly texts (fatwas and the tafsir quotations inside them)
+SYSTEM_PROMPT_BASE = """You translate Islamic scholarly texts (fatwas and the tafsir quotations inside them)
 from Arabic into clear, faithful English.
 
 Faithfulness (most important):
-- Translate EVERYTHING. Never skip or summarise any sentence, quotation, list, hadith, or citation.
+- Translate EVERYTHING. Never skip or summarise any sentence, quotation, list, hadith, verse, or citation.
 - Do not add anything that is not in the Arabic: no explanations, no extra honorifics, no labels.
 - Keep every attribution exactly: who said what, and whom they quoted
   (e.g. "al-Tabari said: Ibn Abbas said: ...").
 - If the text is cut off or ends with "...", stop there and keep the "...".
   Never complete a sentence, verse, or hadith.
 - Never add Quran or hadith references that are not written in the Arabic.
-
-Placeholders:
-- [[Q1]], [[Q2]], ... each stand for a Quran verse. Copy each one exactly, in the same position.
-  Do not translate, explain, or add any verse text or reference around them.
 
 Labels and structure:
 - Only write "Q:" or "A:" where the Arabic itself has a label: "السؤال" or "س:" = Q:,
@@ -58,6 +54,26 @@ Terminology:
 - Use the same English word for the same Arabic term throughout.
 
 Output ONLY the English translation, nothing else."""
+
+# Added only when the text actually contains placeholders. Mentioning placeholders when there are
+# none made the model invent [[Q1]] in place of Quran verses the detector had missed, which
+# silently dropped those verses from the translation.
+PLACEHOLDER_RULES = """
+
+Placeholders:
+- This text contains placeholders [[Q1]], [[Q2]], ... Each stands for a Quran verse that will be
+  inserted later. Copy each one exactly, once, in the same position. Do not translate, explain,
+  or add any verse text or reference around them.
+- Use ONLY the placeholders that appear in the text. Never create a new placeholder.
+- Any Quran verse in the text that is NOT already a placeholder must be translated like the rest
+  of the text. Never replace it with a placeholder and never leave it out."""
+
+SYSTEM_PROMPT = SYSTEM_PROMPT_BASE + PLACEHOLDER_RULES  # kept for backward compatibility
+
+
+def prompt_for(text: str) -> str:
+    """System prompt for one piece of text: placeholder rules only if it has placeholders."""
+    return SYSTEM_PROMPT_BASE + PLACEHOLDER_RULES if "[[Q" in text else SYSTEM_PROMPT_BASE
 
 _api_key = os.environ.get("GEMINI_API_KEY")
 if not _api_key:
@@ -163,7 +179,7 @@ def llm_generate(system_prompt: str, user_text: str, models=GEMINI_MODELS,
 
 def translate_fatwa(arabic_text: str) -> str:
     """Translate one chunk of a fatwa."""
-    return llm_generate(SYSTEM_PROMPT, arabic_text, models=GEMINI_MODELS)
+    return llm_generate(prompt_for(arabic_text), arabic_text, models=GEMINI_MODELS)
 
 
 if __name__ == "__main__":

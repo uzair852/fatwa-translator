@@ -4,7 +4,7 @@ import time
 from quran_data import QURAN_AR, QURAN_EN
 from quran_detect import (find_vowelled_spans, locate_quote, normalize, ref_label,
                           verse_text_en)
-from translate import EXTRACT_MODELS, GEMINI_MODELS, SYSTEM_PROMPT, llm_generate
+from translate import EXTRACT_MODELS, GEMINI_MODELS, llm_generate, prompt_for
 
 # A written reference right after a quote. Supports:
 #   " [الذاريات:56]"            (binbaz.org.sa style)
@@ -25,6 +25,13 @@ PARAGRAPH_SPLIT = re.compile(r"\n\s*\n")
 MAX_CHUNK_CHARS = 4000        # Gemini handles large parts well; fewer parts = more consistent terms
 CONTEXT_CHARS = 1500          # how much of the previous translation to show for consistency
 MIN_WORDS_UNMATCHED = 4       # unmatched vowelled passages this long are counted (usually hadith)
+DROPPED_VERSE_NOTE = "[Quran verse not translated - see the Arabic original]"
+
+INVENTED_PLACEHOLDER_REMINDER = (
+    "IMPORTANT: your previous answer contained the placeholder(s) {keys}, which do not appear in "
+    "the Arabic text. Do not create placeholders. Translate every part of the text, including any "
+    "Quran verse that is not already a placeholder.\n\n"
+)
 
 EXTRACT_PROMPT = """You are given one or more consecutive Quran verses in Arabic, their official English
 translation (Sahih International), and a FRAGMENT of the Arabic that a scholar quoted.
@@ -228,14 +235,12 @@ def split_into_chunks(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list:
     return chunks
 
 
-def translate_chunk(arabic_chunk: str, previous_english: str = "") -> str:
-    """Translate one chunk, showing the end of the previous translation so terms stay consistent."""
+def _build_message(arabic_chunk: str, previous_english: str) -> str:
     if not previous_english:
-        return llm_generate(SYSTEM_PROMPT, arabic_chunk, models=GEMINI_MODELS)
-
+        return arabic_chunk
     # Hide placeholders in the context so the model can't copy them into the new part
     context = PLACEHOLDER.sub("[verse]", previous_english[-CONTEXT_CHARS:])
-    user_msg = (
+    return (
         "CONTEXT - the end of the English translation of the previous part of this same fatwa. "
         "Use the same English terms and transliterations for the same Arabic terms. "
         "Do NOT translate, repeat, or continue this context:\n"
@@ -243,13 +248,31 @@ def translate_chunk(arabic_chunk: str, previous_english: str = "") -> str:
         "Translate ONLY the following Arabic text. Output only its English translation:\n"
         f"<arabic>\n{arabic_chunk}\n</arabic>"
     )
-    english = llm_generate(SYSTEM_PROMPT, user_msg, models=GEMINI_MODELS)
+
+
+def translate_chunk(arabic_chunk: str, previous_english: str = "") -> str:
+    """Translate one chunk, showing the end of the previous translation so terms stay consistent.
+    If the model invents placeholders that are not in the chunk (which drops a verse the detector
+    missed), the chunk is translated once more with an explicit reminder."""
+    system_prompt = prompt_for(arabic_chunk)
+    user_msg = _build_message(arabic_chunk, previous_english)
+    allowed = set(PLACEHOLDER.findall(arabic_chunk))
+
+    english = llm_generate(system_prompt, user_msg, models=GEMINI_MODELS)
+    invented = set(PLACEHOLDER.findall(english)) - allowed
+    if invented:
+        reminder = INVENTED_PLACEHOLDER_REMINDER.format(keys=", ".join(sorted(invented)))
+        english = llm_generate(system_prompt, reminder + user_msg, models=GEMINI_MODELS)
     return re.sub(r"</?(arabic|context)>", "", english).strip()
 
 
 def check_llm_output(english: str, verses: dict) -> list:
-    """Return warnings about missing or duplicated placeholders, or references the LLM invented."""
+    """Return warnings about missing, duplicated or invented placeholders, or references the LLM
+    invented."""
     warnings = []
+    for key in sorted(set(PLACEHOLDER.findall(english)) - set(verses)):
+        warnings.append(f"The model inserted {key}, which is not a detected verse - a Quran verse "
+                        f"the detector missed may have been left out. Check the Arabic.")
     for key in verses:
         count = english.count(key)
         if count == 0:
@@ -281,7 +304,8 @@ def restore_quran(english: str, verses: dict) -> str:
 
         verse_en = verse_en.replace('"', "'")  # avoid nested double quotes
         english = english.replace(key, f'"{verse_en}" {label}')
-    return english
+    # Any placeholder left now was invented by the model; never show it as a bare [[Qn]]
+    return PLACEHOLDER.sub(DROPPED_VERSE_NOTE, english)
 
 
 def unique_verses(verses: dict) -> list:
